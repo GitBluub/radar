@@ -796,6 +796,8 @@ func (s *Server) setupAppRoutes(r chi.Router) {
 			r.Put("/integrations/prometheus", s.handleApplyPrometheusURL)
 			r.Put("/integrations/argocd", s.handleApplyArgoCDConfig)
 			r.Get("/integrations/argocd/status", s.handleArgoCDStatus)
+			r.Post("/integrations/argocd/sso/start", s.handleArgoCDSSOStart)
+			r.Get("/integrations/argocd/sso/status", s.handleArgoCDSSOStatus)
 
 			// Desktop routes
 			r.Post("/desktop/open-url", s.handleDesktopOpenURL)

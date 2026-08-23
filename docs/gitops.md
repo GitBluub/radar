@@ -138,6 +138,17 @@ Setup (Settings → Argo CD, or `PUT /api/integrations/argocd`):
    endpoints. Self-signed installs need the insecure-TLS toggle.
    Alternatively "Use Argo CD CLI session" adopts your local
    `~/.config/argocd` token — an explicit action, never silent.
+3. **SSO installs** (Dex or an external OIDC provider, often with local
+   accounts disabled): "Sign in with SSO" runs the same authorization-code +
+   PKCE flow as `argocd login --sso` — Radar resolves the issuer and client
+   from the server's public `/api/v1/settings`, opens your identity provider
+   in the browser, and receives the redirect on `http://localhost:8085/auth/callback`
+   (the argocd CLI's exact redirect contract, so a provider already set up for
+   the CLI needs no changes). The verified `id_token` is then probed and stored
+   like a pasted token. Requires an explicit server URL and a Radar running on
+   your machine (in-cluster deployments use `RADAR_ARGOCD_TOKEN` instead).
+   SSO session tokens expire on the provider's schedule — Radar does not yet
+   refresh them; when the deep diff drops out, sign in again.
 
 Behavior and guarantees:
 

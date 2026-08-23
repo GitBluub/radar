@@ -1654,6 +1654,66 @@ function ArgoCDEditableField({
     put({ argoCdUrl: sessionUrl, argoCdInsecureTls: insecure, useCliToken: true }, true)
   }
 
+  // SSO login mirrors `argocd login --sso`: the server starts a PKCE flow with a
+  // loopback callback listener, the browser completes it in a new tab, and we
+  // poll the flow until the exchanged session token has been probed and saved.
+  const ssoCancelled = useRef(false)
+  useEffect(() => () => { ssoCancelled.current = true }, [])
+  // Kept while the poll runs so a popup-blocked window.open still leaves the
+  // user a clickable way into the provider.
+  const [ssoAuthUrl, setSsoAuthUrl] = useState<string | null>(null)
+
+  const handleSsoLogin = async () => {
+    const target = url.trim()
+    if (!target) {
+      setState({ status: 'error', error: 'Enter the Argo CD server URL above to sign in with SSO.' })
+      return
+    }
+    setState({ status: 'connecting' })
+    setSsoAuthUrl(null)
+    try {
+      const res = await fetch(apiUrl('/integrations/argocd/sso/start'), {
+        method: 'POST',
+        credentials: getCredentialsMode(),
+        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+        body: JSON.stringify({ argoCdUrl: target, argoCdInsecureTls: insecureTls }),
+      })
+      const data = await res.json().catch(() => null)
+      if (!res.ok || !data?.authUrl) {
+        setState({ status: 'error', error: data?.error || res.statusText })
+        return
+      }
+      setSsoAuthUrl(data.authUrl)
+      window.open(data.authUrl, '_blank', 'noopener')
+      const deadline = Date.now() + 5 * 60 * 1000
+      while (Date.now() < deadline && !ssoCancelled.current) {
+        await new Promise((r) => setTimeout(r, 2000))
+        const st = await fetch(
+          apiUrl(`/integrations/argocd/sso/status?flow=${encodeURIComponent(data.flow)}`),
+          { credentials: getCredentialsMode(), headers: getAuthHeaders() },
+        )
+        const sd = await st.json().catch(() => null)
+        if (!st.ok) {
+          setState({ status: 'error', error: sd?.error || st.statusText })
+          return
+        }
+        if (sd?.status === 'success') {
+          setTokenSetLocal(true)
+          onApplied?.({ url: target, insecureTls, tokenSet: true })
+          setState({ status: 'connected' })
+          return
+        }
+        if (sd?.status === 'error') {
+          setState({ status: 'error', error: sd.error || 'SSO sign-in failed' })
+          return
+        }
+      }
+      if (!ssoCancelled.current) setState({ status: 'error', error: 'SSO sign-in timed out — try again.' })
+    } catch (err) {
+      setState({ status: 'error', error: String(err) })
+    }
+  }
+
   const showConfiguredPlaceholder = effectiveTokenSet && !tokenTouched && !tokenCleared
   const connecting = state.status === 'connecting'
 
@@ -1707,8 +1767,37 @@ function ArgoCDEditableField({
         </div>
       )}
 
+      <div className="mt-3 rounded-md border border-theme-border bg-theme-elevated/50 p-3">
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-sm font-medium text-theme-text-primary">Argo CD uses SSO?</p>
+            <p className="mt-0.5 text-xs text-theme-text-tertiary">
+              Sign in with your identity provider — the same flow as{' '}
+              <code className="inline-code">argocd login --sso</code>. Needs the server URL above.
+            </p>
+          </div>
+          <button
+            onClick={handleSsoLogin}
+            disabled={connecting}
+            className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium btn-brand rounded-md disabled:opacity-50"
+          >
+            {connecting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ExternalLink className="w-3.5 h-3.5" />}
+            Sign in with SSO
+          </button>
+        </div>
+        {connecting && ssoAuthUrl && (
+          <p className="mt-2 text-[11px] text-theme-text-tertiary">
+            Complete the sign-in in the opened tab. Nothing opened?{' '}
+            <a href={ssoAuthUrl} target="_blank" rel="noopener noreferrer" className="text-skyhook-500 hover:underline">
+              Open your identity provider
+            </a>
+            .
+          </p>
+        )}
+      </div>
+
       <label className="block text-sm font-medium text-theme-text-primary mt-3 mb-1">
-        {cliSession ? 'Or paste a token' : 'Auth token'}
+        Or paste a token
       </label>
       <p className="text-xs text-theme-text-tertiary mb-1">
         Lets Radar read your applications. Create one with{' '}
