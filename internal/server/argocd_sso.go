@@ -70,8 +70,8 @@ func (s *Server) handleArgoCDSSOStart(w http.ResponseWriter, r *http.Request) {
 		ArgoURL:     rawURL,
 		InsecureTLS: insecure,
 		Port:        body.Port,
-		OnToken: func(ctx context.Context, idToken string) error {
-			return s.connectAndPersistArgoToken(ctx, rawURL, idToken, insecure)
+		OnToken: func(ctx context.Context, idToken, refreshToken string) error {
+			return s.connectAndPersistArgoToken(ctx, rawURL, idToken, refreshToken, insecure)
 		},
 	})
 	if err != nil {
@@ -107,7 +107,7 @@ func (s *Server) handleArgoCDSSOStatus(w http.ResponseWriter, r *http.Request) {
 // before anything is persisted, roll the live client (and the token's context
 // binding) back on failure. The returned error is user-facing — it must stay
 // token-free.
-func (s *Server) connectAndPersistArgoToken(ctx context.Context, url, token string, insecureTLS bool) error {
+func (s *Server) connectAndPersistArgoToken(ctx context.Context, url, token, refreshToken string, insecureTLS bool) error {
 	prev := config.Load()
 	prevTokenContext := argocd.TokenContext()
 	argocd.SetConfig(url, token, insecureTLS, true)
@@ -129,6 +129,7 @@ func (s *Server) connectAndPersistArgoToken(ctx context.Context, url, token stri
 		c.ArgoCDInsecureTLS = insecureTLS
 		c.ArgoCDTokenContext = argocd.TokenContext()
 		c.ArgoCDTokenSSO = true
+		c.ArgoCDRefreshToken = refreshToken
 	}); err != nil {
 		argocd.RestoreConfig(prev.ArgoCDURL, prev.ArgoCDToken, prev.ArgoCDInsecureTLS, prevTokenContext)
 		log.Printf("[argocd] Failed to persist SSO Argo CD config: %v", err)

@@ -1739,9 +1739,11 @@ function ArgoCDEditableField({
             {argoStatus.tokenSso ? 'Your SSO session has expired' : 'The stored token has expired'}
           </p>
           <p className="mt-1 text-xs text-theme-text-secondary">
-            {argoStatus.tokenSso
-              ? 'Sign in with SSO again below to restore the deep diff.'
-              : 'Generate a new token and paste it below to restore the deep diff.'}
+            {argoStatus.tokenRefreshable
+              ? 'Radar renews it automatically on the next request — if this persists, sign in with SSO again below.'
+              : argoStatus.tokenSso
+                ? 'Sign in with SSO again below to restore the deep diff.'
+                : 'Generate a new token and paste it below to restore the deep diff.'}
           </p>
         </div>
       )}

@@ -5,8 +5,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net/http/httptest"
 	"testing"
 	"time"
+
+	"golang.org/x/oauth2"
 
 	"github.com/skyhook-io/radar/internal/config"
 )
@@ -55,6 +58,100 @@ func TestProbeFailsFastOnExpiredToken(t *testing.T) {
 	}
 	if !errors.Is(err, ErrTokenInvalid) {
 		t.Fatal("ErrTokenExpired must wrap ErrTokenInvalid so existing mappers keep working")
+	}
+}
+
+func TestProbeRefreshesExpiredTokenTransparently(t *testing.T) {
+	fa := &fakeArgo{token: "fresh-token", loggedIn: true}
+	srv := httptest.NewServer(fa.handler())
+	defer srv.Close()
+
+	expired := jwtWithClaims(t, map[string]any{"exp": time.Now().Add(-time.Minute).Unix()})
+	m := newTestManager(config.Config{
+		ArgoCDURL:          srv.URL,
+		ArgoCDToken:        expired,
+		ArgoCDRefreshToken: "rt-1",
+		ArgoCDTokenSSO:     true,
+	})
+	var persistedID, persistedRT string
+	m.refreshSSO = func(_ context.Context, argoURL string, _ bool, rt string) (string, string, error) {
+		if argoURL != srv.URL || rt != "rt-1" {
+			t.Errorf("refreshSSO called with (%q, %q), want (%q, rt-1)", argoURL, rt, srv.URL)
+		}
+		return "fresh-token", "rt-2", nil
+	}
+	m.persistRefreshed = func(id, rt string) error {
+		persistedID, persistedRT = id, rt
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := m.Probe(ctx); err != nil {
+		t.Fatalf("Probe = %v, want transparent refresh + success", err)
+	}
+	if _, ok := m.Get(); !ok {
+		t.Fatal("Get not connected after refresh")
+	}
+	if persistedID != "fresh-token" || persistedRT != "rt-2" {
+		t.Errorf("persisted (%q, %q), want the rotated pair (fresh-token, rt-2)", persistedID, persistedRT)
+	}
+}
+
+func TestProbeClearsDoomedRefreshToken(t *testing.T) {
+	expired := jwtWithClaims(t, map[string]any{"exp": time.Now().Add(-time.Minute).Unix()})
+	m := newTestManager(config.Config{
+		ArgoCDURL:          "http://192.0.2.1:1",
+		ArgoCDToken:        expired,
+		ArgoCDRefreshToken: "rt-dead",
+		ArgoCDTokenSSO:     true,
+	})
+	m.refreshSSO = func(context.Context, string, bool, string) (string, string, error) {
+		return "", "", &oauth2.RetrieveError{ErrorCode: "invalid_grant"}
+	}
+	var persistedID, persistedRT string
+	cleared := false
+	m.persistRefreshed = func(id, rt string) error {
+		persistedID, persistedRT = id, rt
+		cleared = true
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err := m.Probe(ctx)
+	if !errors.Is(err, ErrTokenExpired) {
+		t.Fatalf("Probe = %v, want the original ErrTokenExpired verdict", err)
+	}
+	if !cleared || persistedRT != "" || persistedID != expired {
+		t.Errorf("persisted (%q, %q) cleared=%v, want the dead refresh token dropped and the token kept", persistedID, persistedRT, cleared)
+	}
+}
+
+func TestGetDropsClientWhoseTokenExpired(t *testing.T) {
+	fa := &fakeArgo{loggedIn: true}
+	srv := httptest.NewServer(fa.handler())
+	defer srv.Close()
+
+	valid := jwtWithClaims(t, map[string]any{"exp": time.Now().Add(time.Hour).Unix()})
+	m := newTestManager(config.Config{})
+	m.SetConfig(srv.URL, valid, false, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := m.Probe(ctx); err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if _, ok := m.Get(); !ok {
+		t.Fatal("not connected after successful probe")
+	}
+
+	// Simulate the token aging past exp while the client stays live.
+	m.mu.Lock()
+	m.token = jwtWithClaims(t, map[string]any{"exp": time.Now().Add(-time.Minute).Unix()})
+	m.mu.Unlock()
+
+	if _, ok := m.Get(); ok {
+		t.Fatal("Get handed out a client whose token is expired — calls on it can only 401")
 	}
 }
 

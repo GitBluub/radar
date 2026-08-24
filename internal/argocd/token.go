@@ -38,6 +38,16 @@ func tokenExpiry(token string) (time.Time, bool) {
 	return time.Unix(*claims.Exp, 0), true
 }
 
+// tokenExpirySkew treats a token this close to exp as already dead: a request
+// issued now would land after expiry (or within clock skew of it), so
+// reconnect/refresh proactively instead of collecting one last 401.
+const tokenExpirySkew = 30 * time.Second
+
+func tokenExpiringSoon(token string) bool {
+	exp, ok := tokenExpiry(token)
+	return ok && time.Now().After(exp.Add(-tokenExpirySkew))
+}
+
 // TokenExpiresAt reports the configured token's exp claim. ok is false when no
 // token is set or it carries no readable expiry.
 func TokenExpiresAt() (time.Time, bool) { return defaultManager.TokenExpiresAt() }

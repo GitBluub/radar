@@ -143,6 +143,16 @@ type Manager struct {
 	inCluster   func() bool
 	contextName func() string
 	loadConfig  func() config.Config
+
+	// refreshSSO redeems the stored OIDC refresh token for a new id_token, and
+	// persistRefreshed saves the rotated pair. Injected so tests can fake the
+	// provider round-trip; defaults wired in NewManager.
+	refreshSSO       func(ctx context.Context, argoURL string, insecureTLS bool, refreshToken string) (idToken, newRefreshToken string, err error)
+	persistRefreshed func(idToken, refreshToken string) error
+	// nextRefresh throttles refresh-grant attempts so a provider outage (or a
+	// refreshed-but-still-rejected token) can't turn every probe into an extra
+	// IdP round-trip. Guarded by mu.
+	nextRefresh time.Time
 }
 
 // NewManager builds a Manager wired to the live internal/k8s connection.
@@ -162,6 +172,15 @@ func NewManager() *Manager {
 		inCluster:   k8s.IsInCluster,
 		contextName: k8s.GetContextName,
 		loadConfig:  config.Load,
+		refreshSSO:  refreshSSOToken,
+		persistRefreshed: func(idToken, refreshToken string) error {
+			_, err := config.Update(func(c *config.Config) {
+				c.ArgoCDToken = idToken
+				c.ArgoCDRefreshToken = refreshToken
+				c.ArgoCDTokenSSO = true
+			})
+			return err
+		},
 	}
 }
 
@@ -575,16 +594,29 @@ func (m *Manager) dropConnectionLocked() *activeForward {
 // (nil, false) when unconfigured or not yet (successfully) probed.
 func (m *Manager) Get() (*argoapi.Client, bool) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	// A live client whose token has (nearly) expired must not be handed out —
+	// every call on it would just collect 401s while nothing re-probes, since
+	// probing only happens when there is NO client. Drop it and reconnect
+	// through the probe path, which refreshes an SSO session transparently.
+	var fwd *activeForward
+	if m.client != nil && m.token != "" && tokenExpiringSoon(m.token) {
+		fwd = m.dropConnectionLocked()
+	}
 	if m.client == nil {
 		// Settings persisted by a previous run seed lazily, but nothing would
 		// ever probe them — a restart would silently disable the integration
 		// until the user re-saved Settings. Kick one throttled background
 		// probe; callers see connected=false until it lands.
 		m.maybeProbeInBackgroundLocked()
+		m.mu.Unlock()
+		if fwd != nil {
+			fwd.stop()
+		}
 		return nil, false
 	}
-	return m.client, true
+	client := m.client
+	m.mu.Unlock()
+	return client, true
 }
 
 // maybeProbeInBackgroundLocked starts a background Probe when the manager has
@@ -630,6 +662,12 @@ func (m *Manager) Address() string {
 // reachability, and — when a token is configured — verifies the token via
 // session/userinfo. Errors wrap ErrUnreachable or ErrTokenInvalid so callers
 // can map them to distinct messages.
+//
+// When the token verdict is invalid/expired and an SSO refresh token is
+// stored, one refresh grant is attempted and the probe retried — so a routine
+// id_token expiry heals transparently instead of surfacing. The ORIGINAL
+// verdict is returned when the refresh fails; the refresh failure itself is
+// logged (and a dead refresh token cleared) inside tryRefresh.
 func (m *Manager) Probe(ctx context.Context) error {
 	// Serialize probes. Background reconnection and the synchronous probe from
 	// ManagedResourcesCached would otherwise run discovery + port-forward setup
@@ -637,9 +675,27 @@ func (m *Manager) Probe(ctx context.Context) error {
 	// check only discards STALE results, it doesn't stop two same-generation
 	// probes from both committing (and leaking a port-forward). One probe at a
 	// time; the second re-snapshots and either no-ops or supersedes cleanly.
+	// Serializing the refresh grant under the same lock also keeps two probes
+	// from double-spending a rotating refresh token.
 	m.probeMu.Lock()
 	defer m.probeMu.Unlock()
 
+	err := m.probeLocked(ctx)
+	if err == nil || !errors.Is(err, ErrTokenInvalid) {
+		return err
+	}
+	if rerr := m.tryRefresh(ctx); rerr != nil {
+		return err
+	}
+	// tryRefresh committed new credentials via SetConfig; re-snapshot and probe
+	// them. A second invalid verdict surfaces as-is — nextRefresh throttles any
+	// further grant attempts.
+	return m.probeLocked(ctx)
+}
+
+// probeLocked is one probe pass over a single config snapshot. Caller must
+// hold probeMu.
+func (m *Manager) probeLocked(ctx context.Context) error {
 	m.mu.Lock()
 	m.ensureSeededLocked()
 	// Bracket the client/config capture with two context reads. The kubeconfig
@@ -651,14 +707,14 @@ func (m *Manager) Probe(ctx context.Context) error {
 	ctxAfter := m.currentContextName()
 	m.mu.Unlock()
 
-	// A JWT whose exp has passed is dead no matter what the server would say —
-	// fail fast with the distinct expiry error (an SSO session token's normal
-	// end of life) instead of reporting the endpoint's reachability first and a
-	// generic rejection second.
-	if snap.token != "" {
-		if exp, ok := tokenExpiry(snap.token); ok && time.Now().After(exp) {
-			return ErrTokenExpired
-		}
+	// A JWT whose exp has passed (or is within skew of passing) is dead no
+	// matter what the server would say — fail fast with the distinct expiry
+	// error (an SSO session token's normal end of life) instead of reporting
+	// the endpoint's reachability first and a generic rejection second. The
+	// skew matters for the refresh path: verifying an almost-expired token
+	// would reconnect it, only for Get to drop it again immediately.
+	if snap.token != "" && tokenExpiringSoon(snap.token) {
+		return ErrTokenExpired
 	}
 
 	// Auto-discovery (empty URL) resolves whatever argocd-server the CURRENT
@@ -715,6 +771,61 @@ func (m *Manager) Probe(ctx context.Context) error {
 		m.revMetaCache = nil
 	}
 	m.client = newClient(url, snap.token, snap.insecureTLS)
+	return nil
+}
+
+// refreshCooldown throttles refresh-grant attempts after one has run (either
+// way): a provider outage must not add an IdP round-trip to every probe.
+const refreshCooldown = 30 * time.Second
+
+// errRefreshUnavailable means no refresh was attempted — nothing stored to
+// redeem (or the config is env-managed / throttled), so the caller's original
+// token verdict stands.
+var errRefreshUnavailable = errors.New("argocd: no refresh token available")
+
+// tryRefresh redeems the stored SSO refresh token and commits the new
+// credentials (persist first, then SetConfig so the live manager and the disk
+// agree). A terminal invalid_grant clears the stored refresh token: retrying
+// is pointless, and dropping it is what moves the UI from "renewing" to
+// "sign in again". Caller must hold probeMu.
+func (m *Manager) tryRefresh(ctx context.Context) error {
+	m.mu.Lock()
+	if m.envManaged || m.refreshSSO == nil || m.persistRefreshed == nil {
+		m.mu.Unlock()
+		return errRefreshUnavailable
+	}
+	if time.Now().Before(m.nextRefresh) {
+		m.mu.Unlock()
+		return errRefreshUnavailable
+	}
+	m.nextRefresh = time.Now().Add(refreshCooldown)
+	m.mu.Unlock()
+
+	cfg := m.loadConfig()
+	if cfg.ArgoCDRefreshToken == "" || cfg.ArgoCDURL == "" {
+		return errRefreshUnavailable
+	}
+
+	idToken, newRefresh, err := m.refreshSSO(ctx, cfg.ArgoCDURL, cfg.ArgoCDInsecureTLS, cfg.ArgoCDRefreshToken)
+	if err != nil {
+		if refreshTokenDoomed(err) {
+			log.Printf("[argocd] the SSO refresh token was rejected (invalid_grant) — sign in again to reconnect")
+			if perr := m.persistRefreshed(cfg.ArgoCDToken, ""); perr != nil {
+				log.Printf("[argocd] failed to clear the dead refresh token: %v", perr)
+			}
+			return err
+		}
+		log.Printf("[argocd] SSO token refresh failed (retrying in %s at the earliest): %v",
+			refreshCooldown, redactToken(redactToken(err.Error(), cfg.ArgoCDRefreshToken), cfg.ArgoCDToken))
+		return err
+	}
+
+	if err := m.persistRefreshed(idToken, newRefresh); err != nil {
+		log.Printf("[argocd] failed to persist the refreshed SSO token: %v", err)
+		return err
+	}
+	m.SetConfig(cfg.ArgoCDURL, idToken, cfg.ArgoCDInsecureTLS, true)
+	log.Printf("[argocd] SSO session token refreshed")
 	return nil
 }
 

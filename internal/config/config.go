@@ -60,6 +60,11 @@ type Config struct {
 	// flow rather than being pasted — when it expires, the actionable remedy is
 	// "sign in again", not "mint a new token", and the UI words it accordingly.
 	ArgoCDTokenSSO bool `json:"argoCdTokenSso,omitempty"`
+	// ArgoCDRefreshToken is the OIDC refresh token obtained alongside an SSO
+	// session (offline_access), used to renew ArgoCDToken when it expires.
+	// Same handling as ArgoCDToken: plain text in the 0600 file, redacted from
+	// GET /api/config, preserved across config PUT round-trips.
+	ArgoCDRefreshToken string `json:"argoCdRefreshToken,omitempty"`
 	// AIHistory persists AI investigations (transcripts + verdicts) to a local
 	// SQLite file so they survive restarts. nil = default (true), false = off.
 	AIHistory *bool `json:"aiHistory,omitempty"`

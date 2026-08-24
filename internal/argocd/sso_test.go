@@ -28,9 +28,11 @@ type fakeIdP struct {
 	srv *httptest.Server
 	key *rsa.PrivateKey
 
-	nonce    string
-	audience string
-	sawPKCE  bool
+	nonce       string
+	audience    string
+	sawPKCE     bool
+	lastGrant   string
+	refreshSeen string
 }
 
 func newFakeIdP(t *testing.T) *fakeIdP {
@@ -54,6 +56,7 @@ func newFakeIdP(t *testing.T) *fakeIdP {
 			"response_types_supported":              []string{"code"},
 			"subject_types_supported":               []string{"public"},
 			"id_token_signing_alg_values_supported": []string{"RS256"},
+			"scopes_supported":                      []string{"openid", "profile", "email", "groups", "offline_access"},
 		})
 	})
 	mux.HandleFunc("/keys", func(w http.ResponseWriter, r *http.Request) {
@@ -73,11 +76,16 @@ func newFakeIdP(t *testing.T) *fakeIdP {
 			return
 		}
 		idp.sawPKCE = r.Form.Get("code_verifier") != ""
+		idp.lastGrant = r.Form.Get("grant_type")
+		if idp.lastGrant == "refresh_token" {
+			idp.refreshSeen = r.Form.Get("refresh_token")
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"access_token": "at-test",
-			"token_type":   "bearer",
-			"id_token":     idp.signIDToken(t),
+			"access_token":  "at-test",
+			"token_type":    "bearer",
+			"id_token":      idp.signIDToken(t),
+			"refresh_token": "rt-" + idp.lastGrant,
 		})
 	})
 	return idp
@@ -118,7 +126,7 @@ func freePort(t *testing.T) int {
 	return port
 }
 
-func startTestSSO(t *testing.T, idp *fakeIdP, onToken func(context.Context, string) error) (authValues url.Values, callback string, flowID string) {
+func startTestSSO(t *testing.T, idp *fakeIdP, onToken func(context.Context, string, string) error) (authValues url.Values, callback string, flowID string) {
 	t.Helper()
 	argo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/settings" {
@@ -167,9 +175,10 @@ func waitForTerminalStatus(t *testing.T, flowID string) (SSOStatus, string) {
 
 func TestSSOFlowEndToEnd(t *testing.T) {
 	idp := newFakeIdP(t)
-	var gotToken string
-	q, callback, flowID := startTestSSO(t, idp, func(_ context.Context, idToken string) error {
+	var gotToken, gotRefresh string
+	q, callback, flowID := startTestSSO(t, idp, func(_ context.Context, idToken, refreshToken string) error {
 		gotToken = idToken
+		gotRefresh = refreshToken
 		return nil
 	})
 
@@ -178,6 +187,9 @@ func TestSSOFlowEndToEnd(t *testing.T) {
 	}
 	if q.Get("code_challenge") == "" || q.Get("code_challenge_method") != "S256" {
 		t.Error("authorize URL is missing the S256 PKCE challenge")
+	}
+	if !strings.Contains(q.Get("scope"), "offline_access") {
+		t.Errorf("scope = %q, want offline_access requested when the provider advertises it", q.Get("scope"))
 	}
 	if !strings.HasSuffix(callback, ssoCallbackPath) || !strings.HasPrefix(callback, "http://localhost:") {
 		t.Errorf("redirect_uri = %q, want http://localhost:<port>%s", callback, ssoCallbackPath)
@@ -199,14 +211,45 @@ func TestSSOFlowEndToEnd(t *testing.T) {
 	if gotToken == "" {
 		t.Fatal("OnToken never received the id_token")
 	}
+	if gotRefresh == "" {
+		t.Fatal("OnToken never received the refresh token")
+	}
 	if !idp.sawPKCE {
 		t.Error("token exchange did not carry the PKCE code_verifier")
 	}
 }
 
+func TestRefreshSSOToken(t *testing.T) {
+	idp := newFakeIdP(t)
+	argo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/settings" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"oidcConfig": {"issuer": %q, "cliClientID": "argo-cd-cli"}}`, idp.srv.URL)
+	}))
+	t.Cleanup(argo.Close)
+	idp.audience = "argo-cd-cli"
+
+	id, newRT, err := refreshSSOToken(context.Background(), argo.URL, false, "rt-old")
+	if err != nil {
+		t.Fatalf("refreshSSOToken: %v", err)
+	}
+	if id == "" {
+		t.Fatal("no id_token returned")
+	}
+	if idp.lastGrant != "refresh_token" || idp.refreshSeen != "rt-old" {
+		t.Errorf("grant = %q with refresh %q, want refresh_token grant redeeming rt-old", idp.lastGrant, idp.refreshSeen)
+	}
+	if newRT != "rt-refresh_token" {
+		t.Errorf("newRT = %q, want the rotated refresh token", newRT)
+	}
+}
+
 func TestSSOFlowRejectsStateMismatch(t *testing.T) {
 	idp := newFakeIdP(t)
-	_, callback, flowID := startTestSSO(t, idp, func(context.Context, string) error { return nil })
+	_, callback, flowID := startTestSSO(t, idp, func(context.Context, string, string) error { return nil })
 
 	resp, err := http.Get(callback + "?code=test-code&state=wrong")
 	if err != nil {
@@ -224,7 +267,7 @@ func TestSSOFlowRejectsStateMismatch(t *testing.T) {
 
 func TestSSOFlowSurfacesCommitError(t *testing.T) {
 	idp := newFakeIdP(t)
-	q, callback, flowID := startTestSSO(t, idp, func(context.Context, string) error {
+	q, callback, flowID := startTestSSO(t, idp, func(context.Context, string, string) error {
 		return errors.New("probe failed downstream")
 	})
 
@@ -245,7 +288,7 @@ func TestSSOFlowSurfacesCommitError(t *testing.T) {
 
 func TestSSOFlowSurfacesProviderDenial(t *testing.T) {
 	idp := newFakeIdP(t)
-	q, callback, flowID := startTestSSO(t, idp, func(context.Context, string) error { return nil })
+	q, callback, flowID := startTestSSO(t, idp, func(context.Context, string, string) error { return nil })
 
 	resp, err := http.Get(callback + "?error=access_denied&error_description=nope&state=" + url.QueryEscape(q.Get("state")))
 	if err != nil {

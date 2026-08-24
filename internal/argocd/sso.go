@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -45,14 +46,15 @@ const (
 	SSOStatusError   SSOStatus = "error"
 )
 
-// SSOOptions configures StartSSO. OnToken commits the verified id_token
-// (probe + persist); returning an error marks the flow failed with that
-// message shown to the user, so it must not contain the token.
+// SSOOptions configures StartSSO. OnToken commits the verified id_token and
+// the refresh token that renews it (empty when the provider granted none);
+// returning an error marks the flow failed with that message shown to the
+// user, so it must not contain either token.
 type SSOOptions struct {
 	ArgoURL     string
 	InsecureTLS bool
 	Port        int
-	OnToken     func(ctx context.Context, idToken string) error
+	OnToken     func(ctx context.Context, idToken, refreshToken string) error
 }
 
 type ssoFlow struct {
@@ -165,11 +167,25 @@ func StartSSO(ctx context.Context, opts SSOOptions) (authURL, flowID string, err
 	}
 	verifier := oauth2.GenerateVerifier()
 
+	// Ask for a refresh token so the connection outlives the id_token. Only
+	// when the provider advertises offline_access (strict providers reject an
+	// authorize request carrying unsupported scopes); an absent scopes_supported
+	// list can't disprove support, so ask then too — mirroring the argocd CLI.
+	scopes := sso.Scopes
+	var disc struct {
+		ScopesSupported []string `json:"scopes_supported"`
+	}
+	if provider.Claims(&disc) == nil &&
+		(len(disc.ScopesSupported) == 0 || slices.Contains(disc.ScopesSupported, oidc.ScopeOfflineAccess)) &&
+		!slices.Contains(scopes, oidc.ScopeOfflineAccess) {
+		scopes = append(scopes, oidc.ScopeOfflineAccess)
+	}
+
 	conf := &oauth2.Config{
 		ClientID:    sso.ClientID,
 		Endpoint:    provider.Endpoint(),
 		RedirectURL: fmt.Sprintf("http://localhost:%d%s", port, ssoCallbackPath),
-		Scopes:      sso.Scopes,
+		Scopes:      scopes,
 	}
 	authURL = conf.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier), oidc.Nonce(nonce))
 
@@ -196,14 +212,14 @@ func StartSSO(ctx context.Context, opts SSOOptions) (authURL, flowID string, err
 			return
 		}
 
-		idToken, err := exchangeAndVerify(flowCtx, conf, provider, hc, code, verifier, nonce, sso.ClientID)
+		idToken, refreshToken, err := exchangeAndVerify(flowCtx, conf, provider, hc, code, verifier, nonce, sso.ClientID)
 		if err != nil {
 			flow.finish(SSOStatusError, capSSOError(err.Error()))
 			writeSSOPage(w, false)
 			flow.shutdownSoon()
 			return
 		}
-		if err := opts.OnToken(flowCtx, idToken); err != nil {
+		if err := opts.OnToken(flowCtx, idToken, refreshToken); err != nil {
 			flow.finish(SSOStatusError, capSSOError(err.Error()))
 			writeSSOPage(w, false)
 			flow.shutdownSoon()
@@ -244,23 +260,23 @@ func SSOFlowStatus(id string) (status SSOStatus, errMsg string, ok bool) {
 	return status, errMsg, true
 }
 
-func exchangeAndVerify(ctx context.Context, conf *oauth2.Config, provider *oidc.Provider, hc *http.Client, code, verifier, nonce, clientID string) (string, error) {
+func exchangeAndVerify(ctx context.Context, conf *oauth2.Config, provider *oidc.Provider, hc *http.Client, code, verifier, nonce, clientID string) (idToken, refreshToken string, err error) {
 	tok, err := conf.Exchange(context.WithValue(ctx, oauth2.HTTPClient, hc), code, oauth2.VerifierOption(verifier))
 	if err != nil {
-		return "", fmt.Errorf("token exchange with the identity provider failed: %w", err)
+		return "", "", fmt.Errorf("token exchange with the identity provider failed: %w", err)
 	}
 	raw, _ := tok.Extra("id_token").(string)
 	if raw == "" {
-		return "", errors.New("the identity provider returned no id_token")
+		return "", "", errors.New("the identity provider returned no id_token")
 	}
 	idt, err := provider.Verifier(&oidc.Config{ClientID: clientID}).Verify(ctx, raw)
 	if err != nil {
-		return "", fmt.Errorf("id_token verification failed: %w", err)
+		return "", "", fmt.Errorf("id_token verification failed: %w", err)
 	}
 	if idt.Nonce != nonce {
-		return "", errors.New("id_token nonce mismatch")
+		return "", "", errors.New("id_token nonce mismatch")
 	}
-	return raw, nil
+	return raw, tok.RefreshToken, nil
 }
 
 // shutdownSoon closes the callback listener after the response has had time to

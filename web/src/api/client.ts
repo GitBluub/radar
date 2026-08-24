@@ -3106,10 +3106,12 @@ export interface ArgoStatus {
   address?: string;
   // tokenExpired is definitive — read from the stored JWT's exp, not inferred
   // from a failed probe. tokenSso picks the remedy wording (sign in again vs
-  // mint a new token).
+  // mint a new token); tokenRefreshable means Radar holds a refresh token and
+  // an expiry normally heals on the next probe.
   tokenExpired?: boolean;
   tokenSso?: boolean;
   tokenExpiresAt?: string;
+  tokenRefreshable?: boolean;
 }
 
 export function useArgoStatus(enabled = true) {

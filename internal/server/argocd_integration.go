@@ -33,6 +33,9 @@ func (s *Server) handleArgoCDStatus(w http.ResponseWriter, r *http.Request) {
 		TokenExpired   bool   `json:"tokenExpired,omitempty"`
 		TokenSSO       bool   `json:"tokenSso,omitempty"`
 		TokenExpiresAt string `json:"tokenExpiresAt,omitempty"`
+		// TokenRefreshable = a refresh token is stored, so an expiry normally
+		// heals on the next probe; the UI only says "sign in again" without it.
+		TokenRefreshable bool `json:"tokenRefreshable,omitempty"`
 	}{
 		Configured: argocd.IsConfigured(),
 		Connected:  connected,
@@ -44,7 +47,9 @@ func (s *Server) handleArgoCDStatus(w http.ResponseWriter, r *http.Request) {
 		resp.TokenExpiresAt = exp.UTC().Format(time.RFC3339)
 		resp.TokenExpired = time.Now().After(exp)
 	}
-	resp.TokenSSO = config.Load().ArgoCDTokenSSO
+	cfg := config.Load()
+	resp.TokenSSO = cfg.ArgoCDTokenSSO
+	resp.TokenRefreshable = cfg.ArgoCDRefreshToken != ""
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
 }
@@ -172,8 +177,9 @@ func (s *Server) handleApplyArgoCDConfig(w http.ResponseWriter, r *http.Request)
 				c.ArgoCDTokenContext = argocd.TokenContext()
 			}
 			// A typed or CLI-adopted token replaces any SSO session; a preserved
-			// token keeps its recorded origin.
+			// token keeps its recorded origin and refresh token.
 			c.ArgoCDTokenSSO = false
+			c.ArgoCDRefreshToken = ""
 		}
 	}); err != nil {
 		// The running client must agree with the on-disk config; roll it back —

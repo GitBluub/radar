@@ -147,10 +147,14 @@ Setup (Settings → Argo CD, or `PUT /api/integrations/argocd`):
    the CLI needs no changes). The verified `id_token` is then probed and stored
    like a pasted token. Requires an explicit server URL and a Radar running on
    your machine (in-cluster deployments use `RADAR_ARGOCD_TOKEN` instead).
-   SSO session tokens expire on the provider's schedule — Radar does not yet
-   refresh them, but it reads the stored JWT's `exp` and reports the expiry
-   explicitly (a "session expired — sign in again" banner in Settings and a
-   distinct 403 on diff requests) instead of a generic token rejection.
+   The login requests `offline_access` when the provider supports it and
+   stores the refresh token alongside the session: when the id_token nears its
+   `exp` (30s skew), Radar redeems the refresh grant and rotates both tokens
+   transparently — the connection outlives the id_token. Only when the refresh
+   token itself dies (provider `invalid_grant`: revoked/expired) does Radar
+   drop it and report the state explicitly — a "session expired — sign in
+   again" banner in Settings and a distinct 403 on diff requests — instead of
+   a generic token rejection.
 
 Behavior and guarantees:
 
