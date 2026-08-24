@@ -74,6 +74,9 @@ func TestSSOConfigDexDerivesIssuerFromServerURL(t *testing.T) {
 	if got.ClientID != cliClientID {
 		t.Errorf("clientID = %q, want %q", got.ClientID, cliClientID)
 	}
+	if got.URL != "https://argocd.example.com" {
+		t.Errorf("URL = %q, want the declared URL with the trailing slash trimmed", got.URL)
+	}
 }
 
 func TestSSOConfigDexWithoutPublicURLErrors(t *testing.T) {

@@ -18,6 +18,13 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+
+	"github.com/skyhook-io/radar/internal/config"
 )
 
 // fakeIdP is a minimal OIDC provider: discovery, a JWKS with one RS256 key,
@@ -216,6 +223,91 @@ func TestSSOFlowEndToEnd(t *testing.T) {
 	}
 	if !idp.sawPKCE {
 		t.Error("token exchange did not carry the PKCE code_verifier")
+	}
+}
+
+func TestDiscoverSSOURLReadsArgoCDConfigMap(t *testing.T) {
+	k8sc := k8sfake.NewSimpleClientset(
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "argocd-server", Namespace: "argocd",
+				Labels: map[string]string{"app.kubernetes.io/name": "argocd-server"},
+			},
+			Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "https", Port: 443}}},
+		},
+		&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "argocd-cm", Namespace: "argocd"},
+			Data:       map[string]string{"url": "https://argocd.corp.example.com/"},
+		},
+	)
+	m := newTestManager(config.Config{})
+	m.k8sClient = func() kubernetes.Interface { return k8sc }
+
+	got, err := m.DiscoverSSOURL(context.Background(), false)
+	if err != nil {
+		t.Fatalf("DiscoverSSOURL: %v", err)
+	}
+	// No HTTP endpoint exists anywhere in this test: the URL must come from the
+	// ConfigMap alone, without tunneling to argocd-server.
+	if got != "https://argocd.corp.example.com" {
+		t.Errorf("DiscoverSSOURL = %q, want the argocd-cm url", got)
+	}
+}
+
+func TestDiscoverSSOURLUsesDeclaredURL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/version":
+			_, _ = w.Write([]byte(`{"Version": "v2.13.0"}`))
+		case "/api/v1/settings":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"url": "https://argocd.corp.example.com", "dexConfig": {"connectors": [{"name": "GitHub", "type": "github"}]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// A connected manager reuses its live base URL in resolve(), standing in
+	// for the in-cluster Service / port-forward address — which is exactly the
+	// point: the dialed address and the declared URL differ.
+	m := newTestManager(config.Config{})
+	m.mu.Lock()
+	m.seeded = true
+	m.baseURL = srv.URL
+	m.mu.Unlock()
+
+	got, err := m.DiscoverSSOURL(context.Background(), false)
+	if err != nil {
+		t.Fatalf("DiscoverSSOURL: %v", err)
+	}
+	if got != "https://argocd.corp.example.com" {
+		t.Errorf("DiscoverSSOURL = %q, want the declared URL, not the dialed address", got)
+	}
+}
+
+func TestDiscoverSSOURLErrorsWithoutDeclaredURL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/version":
+			_, _ = w.Write([]byte(`{"Version": "v2.13.0"}`))
+		case "/api/v1/settings":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"oidcConfig": {"issuer": "https://sso.example.com", "clientID": "argo"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	m := newTestManager(config.Config{})
+	m.mu.Lock()
+	m.seeded = true
+	m.baseURL = srv.URL
+	m.mu.Unlock()
+
+	if _, err := m.DiscoverSSOURL(context.Background(), false); err == nil {
+		t.Fatal("want an error when the server declares no public URL — a dialed port-forward address must never become the SSO origin")
 	}
 }
 

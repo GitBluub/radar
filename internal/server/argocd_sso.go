@@ -47,24 +47,32 @@ func (s *Server) handleArgoCDSSOStart(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	rawURL := strings.TrimSpace(body.ArgoCDURL)
-	// SSO needs an explicit server: the settings fetch, the issuer, and the token
-	// all belong to one origin — the two meanings of "empty URL" (auto-discovery)
-	// must not cross, same as CLI-token adoption.
-	if rawURL == "" {
-		s.writeError(w, http.StatusBadRequest, "Provide the Argo CD server URL to sign in with SSO.")
+	if body.Port < 0 || body.Port > 65535 {
+		s.writeError(w, http.StatusBadRequest, "invalid callback port")
 		return
+	}
+	insecure := body.ArgoCDInsecureTLS
+
+	rawURL := strings.TrimSpace(body.ArgoCDURL)
+	if rawURL == "" {
+		// Empty URL = discover the in-cluster argocd-server and use ITS declared
+		// external URL as the SSO origin. The flow then proceeds (and persists)
+		// in explicit-URL mode: the settings fetch, the issuer, and the token
+		// all belong to that one origin — a port-forwarded localhost address
+		// could never be one (the Dex issuer wouldn't match it).
+		resolved, err := argocd.DiscoverSSOURL(r.Context(), insecure)
+		if err != nil {
+			log.Printf("[argocd] SSO URL discovery failed: %s", sanitizeForLog(err.Error()))
+			s.writeError(w, http.StatusBadRequest, strings.TrimPrefix(err.Error(), "argocd: "))
+			return
+		}
+		rawURL = resolved
 	}
 	if err := argocd.ValidateServerURL(rawURL); err != nil {
 		s.writeError(w, http.StatusBadRequest, "Argo CD URL is invalid — it "+err.Error()+" (e.g. https://argocd.example.com)")
 		return
 	}
-	if body.Port < 0 || body.Port > 65535 {
-		s.writeError(w, http.StatusBadRequest, "invalid callback port")
-		return
-	}
 	rawURL = strings.TrimRight(rawURL, "/")
-	insecure := body.ArgoCDInsecureTLS
 
 	authURL, flowID, err := argocd.StartSSO(r.Context(), argocd.SSOOptions{
 		ArgoURL:     rawURL,
@@ -83,7 +91,10 @@ func (s *Server) handleArgoCDSSOStart(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, struct {
 		AuthURL string `json:"authUrl"`
 		Flow    string `json:"flow"`
-	}{AuthURL: authURL, Flow: flowID})
+		// URL is the SSO origin actually used — the discovered declared URL when
+		// the request left it empty — so the UI can show and adopt it.
+		URL string `json:"url"`
+	}{AuthURL: authURL, Flow: flowID, URL: rawURL})
 }
 
 // handleArgoCDSSOStatus reports a login flow's state for the Settings UI poll.

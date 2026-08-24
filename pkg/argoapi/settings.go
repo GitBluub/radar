@@ -13,8 +13,11 @@ var ErrSSONotConfigured = errors.New("argoapi: SSO is not configured on this Arg
 
 // SSOConfig is what a client needs to run the same authorization-code login
 // `argocd login --sso` performs: the OIDC issuer to discover, the client to
-// authenticate as, and the scopes to request.
+// authenticate as, and the scopes to request. URL is the server's own declared
+// external address (settings `url`) — the browser-reachable origin, which may
+// differ from the address this client dialed (in-cluster DNS, a port-forward).
 type SSOConfig struct {
+	URL      string
 	Issuer   string
 	ClientID string
 	Scopes   []string
@@ -57,6 +60,8 @@ func (c *Client) SSOConfig(ctx context.Context) (*SSOConfig, error) {
 		return nil, err
 	}
 
+	declaredURL := strings.TrimRight(strings.TrimSpace(s.URL), "/")
+
 	if o := s.OIDCConfig; o != nil && strings.TrimSpace(o.Issuer) != "" {
 		clientID := strings.TrimSpace(o.CLIClientID)
 		if clientID == "" {
@@ -70,6 +75,7 @@ func (c *Client) SSOConfig(ctx context.Context) (*SSOConfig, error) {
 			scopes = defaultSSOScopes
 		}
 		return &SSOConfig{
+			URL:      declaredURL,
 			Issuer:   strings.TrimRight(strings.TrimSpace(o.Issuer), "/"),
 			ClientID: clientID,
 			Scopes:   scopes,
@@ -77,13 +83,14 @@ func (c *Client) SSOConfig(ctx context.Context) (*SSOConfig, error) {
 	}
 
 	if d := s.DexConfig; d != nil && len(d.Connectors) > 0 {
-		base := strings.TrimRight(strings.TrimSpace(s.URL), "/")
+		base := declaredURL
 		if base == "" {
 			// Dex's issuer is Argo CD's externally-reachable URL — the browser must
 			// resolve it, so the API base the caller dialed is not a safe substitute.
 			return nil, errors.New("argoapi: the server runs Dex but declares no public URL to derive its issuer from")
 		}
 		return &SSOConfig{
+			URL:      declaredURL,
 			Issuer:   base + "/api/dex",
 			ClientID: cliClientID,
 			Scopes:   defaultSSOScopes,

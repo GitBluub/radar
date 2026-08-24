@@ -145,8 +145,13 @@ Setup (Settings → Argo CD, or `PUT /api/integrations/argocd`):
    in the browser, and receives the redirect on `http://localhost:8085/auth/callback`
    (the argocd CLI's exact redirect contract, so a provider already set up for
    the CLI needs no changes). The verified `id_token` is then probed and stored
-   like a pasted token. Requires an explicit server URL and a Radar running on
-   your machine (in-cluster deployments use `RADAR_ARGOCD_TOKEN` instead).
+   like a pasted token. With the URL left empty, Radar discovers the
+   in-cluster argocd-server and signs in against the URL the install itself
+   declares (`argocd-cm`'s `url`, read over the Kubernetes API — the address
+   the Dex issuer derives from, so SSO cannot work unless it is right; a
+   port-forwarded localhost address can never be an SSO origin). Requires a
+   Radar running on your machine (in-cluster deployments use
+   `RADAR_ARGOCD_TOKEN` instead).
    The login requests `offline_access` when the provider supports it and
    stores the refresh token alongside the session: when the id_token nears its
    `exp` (30s skew), Radar redeems the refresh grant and rotates both tokens

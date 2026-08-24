@@ -1671,11 +1671,8 @@ function ArgoCDEditableField({
   const [ssoAuthUrl, setSsoAuthUrl] = useState<string | null>(null)
 
   const handleSsoLogin = async () => {
-    const target = url.trim()
-    if (!target) {
-      setState({ status: 'error', error: 'Enter the Argo CD server URL above to sign in with SSO.' })
-      return
-    }
+    // Empty URL is fine: the server discovers the in-cluster argocd-server and
+    // signs in against its declared external URL, returned as `url`.
     setState({ status: 'connecting' })
     setSsoAuthUrl(null)
     try {
@@ -1683,13 +1680,15 @@ function ArgoCDEditableField({
         method: 'POST',
         credentials: getCredentialsMode(),
         headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
-        body: JSON.stringify({ argoCdUrl: target, argoCdInsecureTls: insecureTls }),
+        body: JSON.stringify({ argoCdUrl: url.trim(), argoCdInsecureTls: insecureTls }),
       })
       const data = await res.json().catch(() => null)
       if (!res.ok || !data?.authUrl) {
         setState({ status: 'error', error: data?.error || res.statusText })
         return
       }
+      const target = (data.url as string) || url.trim()
+      onChangeUrl(target)
       setSsoAuthUrl(data.authUrl)
       window.open(data.authUrl, '_blank', 'noopener')
       const deadline = Date.now() + 5 * 60 * 1000
@@ -1796,7 +1795,8 @@ function ArgoCDEditableField({
             <p className="text-sm font-medium text-theme-text-primary">Argo CD uses SSO?</p>
             <p className="mt-0.5 text-xs text-theme-text-tertiary">
               Sign in with your identity provider — the same flow as{' '}
-              <code className="inline-code">argocd login --sso</code>. Needs the server URL above.
+              <code className="inline-code">argocd login --sso</code>. Uses the URL above, or
+              discovers the in-cluster argocd-server&apos;s declared URL when left blank.
             </p>
           </div>
           <button

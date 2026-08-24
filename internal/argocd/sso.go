@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"slices"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/skyhook-io/radar/pkg/argoapi"
 )
@@ -92,6 +94,91 @@ var (
 	ssoMu     sync.Mutex
 	ssoActive *ssoFlow
 )
+
+// DiscoverSSOURL resolves the Argo CD server's declared external URL for an
+// SSO login when the user left the URL empty: the existing in-cluster
+// discovery (Service DNS, else a port-forward) reaches the API, and the
+// public settings' `url` field — the address the Dex issuer derives from, so
+// SSO cannot work unless it is set correctly — names the browser-reachable
+// origin. Ingress parsing would be a guess across Ingress/HTTPRoute/LB
+// shapes; the server's own declaration is authoritative.
+//
+// Trust note: this sends the user's browser to whatever URL the discovered
+// in-cluster argocd-server declares. That matches the existing discovery
+// trust model (tokenless probes, nothing secret disclosed), and the resolved
+// URL is returned to the UI so the user sees where they are signing in.
+func DiscoverSSOURL(ctx context.Context, insecureTLS bool) (string, error) {
+	return defaultManager.DiscoverSSOURL(ctx, insecureTLS)
+}
+
+func (m *Manager) DiscoverSSOURL(ctx context.Context, insecureTLS bool) (string, error) {
+	// Serialize with probes: resolve() may install a port-forward and touches
+	// m.baseURL/m.forward under the same invariants Probe relies on.
+	m.probeMu.Lock()
+	defer m.probeMu.Unlock()
+
+	m.mu.Lock()
+	m.ensureSeededLocked()
+	snap := m.snapshotLocked()
+	m.mu.Unlock()
+	// Discovery-only snapshot: no manual URL (force discovery), no token
+	// (nothing to protect — and nothing to disclose to candidates), the
+	// caller's TLS mode.
+	snap.manualURL = ""
+	snap.token = ""
+	snap.insecureTLS = insecureTLS
+
+	// Cheapest and most robust path first: `url` in each candidate's argocd-cm,
+	// read over the Kubernetes API — no tunnel to argocd-server at all. The
+	// HTTP-settings fallback below needs the API reachable, and its port-forward
+	// leg dials the pod's loopback, which some environments reset (observed:
+	// argocd-server accepting on the pod IP but resetting 127.0.0.1).
+	if u, err := m.declaredURLFromConfigMaps(ctx, snap); err == nil && u != "" {
+		return u, nil
+	}
+
+	addr, err := m.resolve(ctx, snap)
+	if err != nil {
+		return "", err
+	}
+	sso, err := argoapi.New(argoapi.Options{BaseURL: addr, InsecureSkipTLSVerify: insecureTLS}).SSOConfig(ctx)
+	if err != nil {
+		if errors.Is(err, argoapi.ErrSSONotConfigured) {
+			return "", errors.New("argocd: the discovered Argo CD server has no SSO configured — use an API token instead")
+		}
+		return "", fmt.Errorf("argocd: could not read the discovered server's SSO settings: %w", err)
+	}
+	if sso.URL == "" {
+		return "", errors.New("argocd: the discovered Argo CD server declares no public URL — enter the server URL explicitly")
+	}
+	return sso.URL, nil
+}
+
+// declaredURLFromConfigMaps reads `url` from argocd-cm (the install's fixed
+// ConfigMap name) in each discovered argocd-server candidate's namespace —
+// candidate order (conventional "argocd" namespace first) picks the install
+// on multi-install clusters. Errors (no candidates, RBAC-denied ConfigMap
+// reads) just mean "try the HTTP settings path instead".
+func (m *Manager) declaredURLFromConfigMaps(ctx context.Context, snap probeSnapshot) (string, error) {
+	if snap.k8sClient == nil {
+		return "", errors.New("no kubernetes client")
+	}
+	cands, err := discoverCandidates(ctx, snap.k8sClient)
+	if err != nil {
+		return "", err
+	}
+	for _, cand := range cands {
+		cm, err := snap.k8sClient.CoreV1().ConfigMaps(cand.namespace).Get(ctx, "argocd-cm", metav1.GetOptions{})
+		if err != nil {
+			continue
+		}
+		if u := strings.TrimRight(strings.TrimSpace(cm.Data["url"]), "/"); u != "" {
+			log.Printf("[argocd] Discovered declared URL %s from %s/argocd-cm", u, cand.namespace)
+			return u, nil
+		}
+	}
+	return "", errors.New("no candidate declared a URL")
+}
 
 // StartSSO resolves the server's SSO configuration, starts the loopback
 // callback listener, and returns the provider authorize URL for the browser
