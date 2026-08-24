@@ -138,6 +138,28 @@ Setup (Settings → Argo CD, or `PUT /api/integrations/argocd`):
    endpoints. Self-signed installs need the insecure-TLS toggle.
    Alternatively "Use Argo CD CLI session" adopts your local
    `~/.config/argocd` token — an explicit action, never silent.
+3. **SSO installs** (Dex or an external OIDC provider, often with local
+   accounts disabled): "Sign in with SSO" runs the same authorization-code +
+   PKCE flow as `argocd login --sso` — Radar resolves the issuer and client
+   from the server's public `/api/v1/settings`, opens your identity provider
+   in the browser, and receives the redirect on `http://localhost:8085/auth/callback`
+   (the argocd CLI's exact redirect contract, so a provider already set up for
+   the CLI needs no changes). The verified `id_token` is then probed and stored
+   like a pasted token. With the URL left empty, Radar discovers the
+   in-cluster argocd-server and signs in against the URL the install itself
+   declares (`argocd-cm`'s `url`, read over the Kubernetes API — the address
+   the Dex issuer derives from, so SSO cannot work unless it is right; a
+   port-forwarded localhost address can never be an SSO origin). Requires a
+   Radar running on your machine (in-cluster deployments use
+   `RADAR_ARGOCD_TOKEN` instead).
+   The login requests `offline_access` when the provider supports it and
+   stores the refresh token alongside the session: when the id_token nears its
+   `exp` (30s skew), Radar redeems the refresh grant and rotates both tokens
+   transparently — the connection outlives the id_token. Only when the refresh
+   token itself dies (provider `invalid_grant`: revoked/expired) does Radar
+   drop it and report the state explicitly — a "session expired — sign in
+   again" banner in Settings and a distinct 403 on diff requests — instead of
+   a generic token rejection.
 
 Behavior and guarantees:
 

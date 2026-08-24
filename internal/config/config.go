@@ -56,6 +56,15 @@ type Config struct {
 	// and restoring it to the *current* context would defeat the cross-cluster
 	// guard. Empty for explicit-URL tokens (the origin guard governs those).
 	ArgoCDTokenContext string `json:"argoCdTokenContext,omitempty"`
+	// ArgoCDTokenSSO records that the stored token came from the browser SSO
+	// flow rather than being pasted — when it expires, the actionable remedy is
+	// "sign in again", not "mint a new token", and the UI words it accordingly.
+	ArgoCDTokenSSO bool `json:"argoCdTokenSso,omitempty"`
+	// ArgoCDRefreshToken is the OIDC refresh token obtained alongside an SSO
+	// session (offline_access), used to renew ArgoCDToken when it expires.
+	// Same handling as ArgoCDToken: plain text in the 0600 file, redacted from
+	// GET /api/config, preserved across config PUT round-trips.
+	ArgoCDRefreshToken string `json:"argoCdRefreshToken,omitempty"`
 	// AIHistory persists AI investigations (transcripts + verdicts) to a local
 	// SQLite file so they survive restarts. nil = default (true), false = off.
 	AIHistory *bool `json:"aiHistory,omitempty"`

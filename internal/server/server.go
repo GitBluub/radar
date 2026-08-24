@@ -796,6 +796,8 @@ func (s *Server) setupAppRoutes(r chi.Router) {
 			r.Put("/integrations/prometheus", s.handleApplyPrometheusURL)
 			r.Put("/integrations/argocd", s.handleApplyArgoCDConfig)
 			r.Get("/integrations/argocd/status", s.handleArgoCDStatus)
+			r.Post("/integrations/argocd/sso/start", s.handleArgoCDSSOStart)
+			r.Get("/integrations/argocd/sso/status", s.handleArgoCDSSOStatus)
 
 			// Desktop routes
 			r.Post("/desktop/open-url", s.handleDesktopOpenURL)
@@ -5129,6 +5131,7 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	file.PrometheusHeaders = nil
 	tokenSet := file.ArgoCDToken != ""
 	file.ArgoCDToken = ""
+	file.ArgoCDRefreshToken = ""
 	// When the integration is environment-managed, the on-disk URL/TLS are ignored;
 	// surface the effective env values (and the token-set signal) so the read-only
 	// Settings card shows the real endpoint rather than stale disk config. When env
@@ -5166,6 +5169,7 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		effective := *s.effectiveConfig
 		effective.PrometheusHeaders = nil
 		effective.ArgoCDToken = ""
+		effective.ArgoCDRefreshToken = ""
 		resp.Effective = effective
 	}
 	s.writeJSON(w, resp)
@@ -5197,11 +5201,14 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 			promURL          string
 			argoURL          string
 			argoToken        string
+			argoRefreshToken string
 			argoInsecure     bool
 			argoTokenContext string
+			argoTokenSSO     bool
 		}{
 			c.PrometheusHeaders, c.PrometheusHeadersFromEnv, c.PrometheusURL,
-			c.ArgoCDURL, c.ArgoCDToken, c.ArgoCDInsecureTLS, c.ArgoCDTokenContext,
+			c.ArgoCDURL, c.ArgoCDToken, c.ArgoCDRefreshToken, c.ArgoCDInsecureTLS,
+			c.ArgoCDTokenContext, c.ArgoCDTokenSSO,
 		}
 		*c = updated
 		c.PrometheusHeaders = preserved.promHeaders
@@ -5209,8 +5216,10 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		c.PrometheusURL = preserved.promURL
 		c.ArgoCDURL = preserved.argoURL
 		c.ArgoCDToken = preserved.argoToken
+		c.ArgoCDRefreshToken = preserved.argoRefreshToken
 		c.ArgoCDInsecureTLS = preserved.argoInsecure
 		c.ArgoCDTokenContext = preserved.argoTokenContext
+		c.ArgoCDTokenSSO = preserved.argoTokenSSO
 	})
 	if err != nil {
 		log.Printf("[config] Failed to save config: %v", err)
@@ -5219,6 +5228,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	result.PrometheusHeaders = nil
 	result.ArgoCDToken = ""
+	result.ArgoCDRefreshToken = ""
 	s.writeJSON(w, result)
 }
 

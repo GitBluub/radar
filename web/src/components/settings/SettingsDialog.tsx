@@ -871,7 +871,13 @@ function OverviewPanel({ active, onNavigate }: { active: boolean; onNavigate: (s
       // Configured-but-not-connected is often a permanently rejected/expired
       // token, not a transient reconnect — "Not reachable" matches Prometheus and
       // doesn't imply it will recover on its own.
-      value: argo?.connected ? 'Connected' : argo?.configured ? 'Not reachable' : 'Not connected',
+      value: argo?.connected
+        ? 'Connected'
+        : argo?.tokenExpired
+          ? 'Session expired'
+          : argo?.configured
+            ? 'Not reachable'
+            : 'Not connected',
       detail: argo?.connected ? argo.address : undefined,
     },
     {
@@ -1568,6 +1574,7 @@ function ArgoCDEditableField({
   onApplied?: (v: { url: string; insecureTls: boolean; tokenSet: boolean }) => void
 }) {
   const [state, setState] = useState<ArgoState>({ status: 'idle' })
+  const { data: argoStatus } = useArgoStatus()
   // Token editor three-way state: `touched` = user typed a value (replaces the
   // stored token); `cleared` = user hit Clear (send "" to wipe it); neither =
   // leave the stored token untouched (omit from the PUT).
@@ -1654,6 +1661,65 @@ function ArgoCDEditableField({
     put({ argoCdUrl: sessionUrl, argoCdInsecureTls: insecure, useCliToken: true }, true)
   }
 
+  // SSO login mirrors `argocd login --sso`: the server starts a PKCE flow with a
+  // loopback callback listener, the browser completes it in a new tab, and we
+  // poll the flow until the exchanged session token has been probed and saved.
+  const ssoCancelled = useRef(false)
+  useEffect(() => () => { ssoCancelled.current = true }, [])
+  // Kept while the poll runs so a popup-blocked window.open still leaves the
+  // user a clickable way into the provider.
+  const [ssoAuthUrl, setSsoAuthUrl] = useState<string | null>(null)
+
+  const handleSsoLogin = async () => {
+    // Empty URL is fine: the server discovers the in-cluster argocd-server and
+    // signs in against its declared external URL, returned as `url`.
+    setState({ status: 'connecting' })
+    setSsoAuthUrl(null)
+    try {
+      const res = await fetch(apiUrl('/integrations/argocd/sso/start'), {
+        method: 'POST',
+        credentials: getCredentialsMode(),
+        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+        body: JSON.stringify({ argoCdUrl: url.trim(), argoCdInsecureTls: insecureTls }),
+      })
+      const data = await res.json().catch(() => null)
+      if (!res.ok || !data?.authUrl) {
+        setState({ status: 'error', error: data?.error || res.statusText })
+        return
+      }
+      const target = (data.url as string) || url.trim()
+      onChangeUrl(target)
+      setSsoAuthUrl(data.authUrl)
+      window.open(data.authUrl, '_blank', 'noopener')
+      const deadline = Date.now() + 5 * 60 * 1000
+      while (Date.now() < deadline && !ssoCancelled.current) {
+        await new Promise((r) => setTimeout(r, 2000))
+        const st = await fetch(
+          apiUrl(`/integrations/argocd/sso/status?flow=${encodeURIComponent(data.flow)}`),
+          { credentials: getCredentialsMode(), headers: getAuthHeaders() },
+        )
+        const sd = await st.json().catch(() => null)
+        if (!st.ok) {
+          setState({ status: 'error', error: sd?.error || st.statusText })
+          return
+        }
+        if (sd?.status === 'success') {
+          setTokenSetLocal(true)
+          onApplied?.({ url: target, insecureTls, tokenSet: true })
+          setState({ status: 'connected' })
+          return
+        }
+        if (sd?.status === 'error') {
+          setState({ status: 'error', error: sd.error || 'SSO sign-in failed' })
+          return
+        }
+      }
+      if (!ssoCancelled.current) setState({ status: 'error', error: 'SSO sign-in timed out — try again.' })
+    } catch (err) {
+      setState({ status: 'error', error: String(err) })
+    }
+  }
+
   const showConfiguredPlaceholder = effectiveTokenSet && !tokenTouched && !tokenCleared
   const connecting = state.status === 'connecting'
 
@@ -1664,6 +1730,22 @@ function ArgoCDEditableField({
         Application pages — what Git declares vs what's actually running. Without it, Radar falls
         back to a lighter annotation-based drift that can miss fields.
       </p>
+
+      {argoStatus?.tokenExpired && state.status !== 'connected' && (
+        <div className="mb-3 rounded-md border border-amber-500/30 bg-amber-500/[0.07] p-3">
+          <p className="flex items-center gap-1.5 text-sm font-medium text-amber-600 dark:text-amber-400/90">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            {argoStatus.tokenSso ? 'Your SSO session has expired' : 'The stored token has expired'}
+          </p>
+          <p className="mt-1 text-xs text-theme-text-secondary">
+            {argoStatus.tokenRefreshable
+              ? 'Radar renews it automatically on the next request — if this persists, sign in with SSO again below.'
+              : argoStatus.tokenSso
+                ? 'Sign in with SSO again below to restore the deep diff.'
+                : 'Generate a new token and paste it below to restore the deep diff.'}
+          </p>
+        </div>
+      )}
 
       <label className="block text-sm font-medium text-theme-text-primary mb-1">Server URL</label>
       <p className="text-xs text-theme-text-tertiary mb-1">
@@ -1707,8 +1789,38 @@ function ArgoCDEditableField({
         </div>
       )}
 
+      <div className="mt-3 rounded-md border border-theme-border bg-theme-elevated/50 p-3">
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-sm font-medium text-theme-text-primary">Argo CD uses SSO?</p>
+            <p className="mt-0.5 text-xs text-theme-text-tertiary">
+              Sign in with your identity provider — the same flow as{' '}
+              <code className="inline-code">argocd login --sso</code>. Uses the URL above, or
+              discovers the in-cluster argocd-server&apos;s declared URL when left blank.
+            </p>
+          </div>
+          <button
+            onClick={handleSsoLogin}
+            disabled={connecting}
+            className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium btn-brand rounded-md disabled:opacity-50"
+          >
+            {connecting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ExternalLink className="w-3.5 h-3.5" />}
+            Sign in with SSO
+          </button>
+        </div>
+        {connecting && ssoAuthUrl && (
+          <p className="mt-2 text-[11px] text-theme-text-tertiary">
+            Complete the sign-in in the opened tab. Nothing opened?{' '}
+            <a href={ssoAuthUrl} target="_blank" rel="noopener noreferrer" className="text-skyhook-500 hover:underline">
+              Open your identity provider
+            </a>
+            .
+          </p>
+        )}
+      </div>
+
       <label className="block text-sm font-medium text-theme-text-primary mt-3 mb-1">
-        {cliSession ? 'Or paste a token' : 'Auth token'}
+        Or paste a token
       </label>
       <p className="text-xs text-theme-text-tertiary mb-1">
         Lets Radar read your applications. Create one with{' '}
