@@ -651,6 +651,16 @@ func (m *Manager) Probe(ctx context.Context) error {
 	ctxAfter := m.currentContextName()
 	m.mu.Unlock()
 
+	// A JWT whose exp has passed is dead no matter what the server would say —
+	// fail fast with the distinct expiry error (an SSO session token's normal
+	// end of life) instead of reporting the endpoint's reachability first and a
+	// generic rejection second.
+	if snap.token != "" {
+		if exp, ok := tokenExpiry(snap.token); ok && time.Now().After(exp) {
+			return ErrTokenExpired
+		}
+	}
+
 	// Auto-discovery (empty URL) resolves whatever argocd-server the CURRENT
 	// cluster exposes. A token bound to a different context must NOT be sent to
 	// it — the in-cluster Service DNS is identical across clusters, so the URL

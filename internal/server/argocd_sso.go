@@ -128,6 +128,7 @@ func (s *Server) connectAndPersistArgoToken(ctx context.Context, url, token stri
 		c.ArgoCDToken = token
 		c.ArgoCDInsecureTLS = insecureTLS
 		c.ArgoCDTokenContext = argocd.TokenContext()
+		c.ArgoCDTokenSSO = true
 	}); err != nil {
 		argocd.RestoreConfig(prev.ArgoCDURL, prev.ArgoCDToken, prev.ArgoCDInsecureTLS, prevTokenContext)
 		log.Printf("[argocd] Failed to persist SSO Argo CD config: %v", err)

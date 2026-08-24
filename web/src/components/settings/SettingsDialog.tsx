@@ -871,7 +871,13 @@ function OverviewPanel({ active, onNavigate }: { active: boolean; onNavigate: (s
       // Configured-but-not-connected is often a permanently rejected/expired
       // token, not a transient reconnect — "Not reachable" matches Prometheus and
       // doesn't imply it will recover on its own.
-      value: argo?.connected ? 'Connected' : argo?.configured ? 'Not reachable' : 'Not connected',
+      value: argo?.connected
+        ? 'Connected'
+        : argo?.tokenExpired
+          ? 'Session expired'
+          : argo?.configured
+            ? 'Not reachable'
+            : 'Not connected',
       detail: argo?.connected ? argo.address : undefined,
     },
     {
@@ -1568,6 +1574,7 @@ function ArgoCDEditableField({
   onApplied?: (v: { url: string; insecureTls: boolean; tokenSet: boolean }) => void
 }) {
   const [state, setState] = useState<ArgoState>({ status: 'idle' })
+  const { data: argoStatus } = useArgoStatus()
   // Token editor three-way state: `touched` = user typed a value (replaces the
   // stored token); `cleared` = user hit Clear (send "" to wipe it); neither =
   // leave the stored token untouched (omit from the PUT).
@@ -1724,6 +1731,20 @@ function ArgoCDEditableField({
         Application pages — what Git declares vs what's actually running. Without it, Radar falls
         back to a lighter annotation-based drift that can miss fields.
       </p>
+
+      {argoStatus?.tokenExpired && state.status !== 'connected' && (
+        <div className="mb-3 rounded-md border border-amber-500/30 bg-amber-500/[0.07] p-3">
+          <p className="flex items-center gap-1.5 text-sm font-medium text-amber-600 dark:text-amber-400/90">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            {argoStatus.tokenSso ? 'Your SSO session has expired' : 'The stored token has expired'}
+          </p>
+          <p className="mt-1 text-xs text-theme-text-secondary">
+            {argoStatus.tokenSso
+              ? 'Sign in with SSO again below to restore the deep diff.'
+              : 'Generate a new token and paste it below to restore the deep diff.'}
+          </p>
+        </div>
+      )}
 
       <label className="block text-sm font-medium text-theme-text-primary mb-1">Server URL</label>
       <p className="text-xs text-theme-text-tertiary mb-1">

@@ -148,7 +148,9 @@ Setup (Settings → Argo CD, or `PUT /api/integrations/argocd`):
    like a pasted token. Requires an explicit server URL and a Radar running on
    your machine (in-cluster deployments use `RADAR_ARGOCD_TOKEN` instead).
    SSO session tokens expire on the provider's schedule — Radar does not yet
-   refresh them; when the deep diff drops out, sign in again.
+   refresh them, but it reads the stored JWT's `exp` and reports the expiry
+   explicitly (a "session expired — sign in again" banner in Settings and a
+   distinct 403 on diff requests) instead of a generic token rejection.
 
 Behavior and guarantees:
 

@@ -56,6 +56,10 @@ type Config struct {
 	// and restoring it to the *current* context would defeat the cross-cluster
 	// guard. Empty for explicit-URL tokens (the origin guard governs those).
 	ArgoCDTokenContext string `json:"argoCdTokenContext,omitempty"`
+	// ArgoCDTokenSSO records that the stored token came from the browser SSO
+	// flow rather than being pasted — when it expires, the actionable remedy is
+	// "sign in again", not "mint a new token", and the UI words it accordingly.
+	ArgoCDTokenSSO bool `json:"argoCdTokenSso,omitempty"`
 	// AIHistory persists AI investigations (transcripts + verdicts) to a local
 	// SQLite file so they survive restarts. nil = default (true), false = off.
 	AIHistory *bool `json:"aiHistory,omitempty"`

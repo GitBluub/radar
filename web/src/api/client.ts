@@ -3104,6 +3104,12 @@ export interface ArgoStatus {
   configured: boolean;
   connected: boolean;
   address?: string;
+  // tokenExpired is definitive — read from the stored JWT's exp, not inferred
+  // from a failed probe. tokenSso picks the remedy wording (sign in again vs
+  // mint a new token).
+  tokenExpired?: boolean;
+  tokenSso?: boolean;
+  tokenExpiresAt?: string;
 }
 
 export function useArgoStatus(enabled = true) {

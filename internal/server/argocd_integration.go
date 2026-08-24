@@ -27,6 +27,12 @@ func (s *Server) handleArgoCDStatus(w http.ResponseWriter, r *http.Request) {
 		Configured bool   `json:"configured"`
 		Connected  bool   `json:"connected"`
 		Address    string `json:"address,omitempty"`
+		// TokenExpired is definitive (read from the stored JWT's exp, not from a
+		// failed probe), so the UI can say "sign in again" instead of the generic
+		// rejection; TokenSSO picks the wording (re-run SSO vs mint a new token).
+		TokenExpired   bool   `json:"tokenExpired,omitempty"`
+		TokenSSO       bool   `json:"tokenSso,omitempty"`
+		TokenExpiresAt string `json:"tokenExpiresAt,omitempty"`
 	}{
 		Configured: argocd.IsConfigured(),
 		Connected:  connected,
@@ -34,6 +40,11 @@ func (s *Server) handleArgoCDStatus(w http.ResponseWriter, r *http.Request) {
 	if connected {
 		resp.Address = argocd.Address()
 	}
+	if exp, ok := argocd.TokenExpiresAt(); ok {
+		resp.TokenExpiresAt = exp.UTC().Format(time.RFC3339)
+		resp.TokenExpired = time.Now().After(exp)
+	}
+	resp.TokenSSO = config.Load().ArgoCDTokenSSO
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
 }
@@ -160,6 +171,9 @@ func (s *Server) handleApplyArgoCDConfig(w http.ResponseWriter, r *http.Request)
 			} else {
 				c.ArgoCDTokenContext = argocd.TokenContext()
 			}
+			// A typed or CLI-adopted token replaces any SSO session; a preserved
+			// token keeps its recorded origin.
+			c.ArgoCDTokenSSO = false
 		}
 	}); err != nil {
 		// The running client must agree with the on-disk config; roll it back —
@@ -179,6 +193,16 @@ func (s *Server) handleApplyArgoCDConfig(w http.ResponseWriter, r *http.Request)
 		Address:   argocd.Address(),
 		TokenSet:  token != "",
 	})
+}
+
+// argoTokenExpiredMessage words the definitive-expiry error by the token's
+// recorded origin: an SSO session is renewed by signing in again, a minted
+// token by generating a new one.
+func argoTokenExpiredMessage() string {
+	if config.Load().ArgoCDTokenSSO {
+		return "Your Argo CD SSO session has expired — sign in with SSO again in Settings → Argo CD."
+	}
+	return "The Argo CD token has expired — generate a new one and paste it in Settings → Argo CD."
 }
 
 // sameArgoOrigin reports whether two Argo CD URLs address the same server.
